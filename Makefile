@@ -23,11 +23,12 @@ TEST_BINS = \
 	$(BUILD_DIR)/entryevo_guidance_udp_test \
 	$(BUILD_DIR)/f54_most_test \
 	$(BUILD_DIR)/f54_most_controller_test \
+	$(BUILD_DIR)/gear_screen_test \
 	$(BUILD_DIR)/f54_most_sink_test \
 	$(BUILD_DIR)/test_cinemo_rgd_abi32 \
 	$(BUILD_DIR)/test_cinemo_rgd_identification_wire
 
-.PHONY: all test check clean target-toolchain-check
+.PHONY: all test check clean target-toolchain-check reference hud-test
 
 all: $(TEST_BINS)
 
@@ -48,7 +49,7 @@ target-toolchain-check: $(BUILD_DIR)/target/toolchain_smoke
 	python3 tools/inspect_elf.py $(BUILD_DIR)/target/toolchain_smoke
 
 TARGET_CANDIDATE_SOURCES = src/carplay_preload.cpp src/hook_call_gate.cpp src/carplay_hook_bridge.cpp src/carplay_arm32.cpp src/guidance_candidate.cpp src/native_session_manager.cpp src/native_subscription_pump.cpp src/joinable_native_worker.cpp src/acquisition_session.cpp src/rgd_guidance_adapter.cpp src/guidance_model.cpp src/guidance_datagram.cpp src/entryevo_guidance_udp.cpp src/f54_hud.cpp src/nme_array_owner.cpp src/identify_rgd_builder.cpp
-FORWARDER_SOURCES = src/entryevo_guidance_forwarder.cpp src/entryevo_guidance_udp.cpp src/guidance_datagram.cpp src/f54_most_sink.cpp src/f54_most_controller.cpp src/f54_most.cpp src/entryevo_vmost.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp
+FORWARDER_SOURCES = src/entryevo_guidance_forwarder.cpp src/entryevo_guidance_udp.cpp src/guidance_datagram.cpp src/f54_most_sink.cpp src/f54_most_controller.cpp src/f54_most.cpp src/entryevo_vmost.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp src/rgd_guidance_adapter.cpp
 PROBE_SOURCES = src/f54_most_probe.cpp src/f54_most_controller.cpp src/f54_most.cpp src/entryevo_vmost.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp
 
 $(BUILD_DIR)/target/iap2_rgd.o: $(UPSTREAM_RGD_DIR)/iap2_rgd.c $(UPSTREAM_RGD_DIR)/iap2_rgd.h | $(BUILD_DIR)/target
@@ -58,8 +59,8 @@ $(BUILD_DIR)/target/libentryevo_guidance.so: $(TARGET_CANDIDATE_SOURCES) $(BUILD
 	$(ZIG) c++ -target $(TARGET_TRIPLE) -std=c++11 -Wall -Wextra -Werror -pedantic -Os -fPIC -shared -pthread -Isrc -I$(UPSTREAM_RGD_DIR) $(TARGET_CANDIDATE_SOURCES) $(BUILD_DIR)/target/iap2_rgd.o -Wl,--no-undefined -Wl,--version-script=src/entryevo_guidance.map -Wl,-soname,libentryevo_guidance.so -ldl -o $@
 	python3 tools/inspect_elf.py --require-preload $@
 
-$(BUILD_DIR)/target/entryevo-guidance-forwarder: $(FORWARDER_SOURCES) | $(BUILD_DIR)/target
-	$(ZIG) c++ -target $(TARGET_TRIPLE) -std=c++11 -Wall -Wextra -Werror -pedantic -Os -pthread -Isrc $(FORWARDER_SOURCES) -ldl -o $@
+$(BUILD_DIR)/target/entryevo-guidance-forwarder: $(FORWARDER_SOURCES) $(BUILD_DIR)/target/iap2_rgd.o | $(BUILD_DIR)/target
+	$(ZIG) c++ -target $(TARGET_TRIPLE) -std=c++11 -Wall -Wextra -Werror -pedantic -Os -pthread -Isrc -I$(UPSTREAM_RGD_DIR) $(FORWARDER_SOURCES) $(BUILD_DIR)/target/iap2_rgd.o -ldl -o $@
 	python3 tools/inspect_elf.py $@
 
 $(BUILD_DIR)/target/f54-most-probe: $(PROBE_SOURCES) | $(BUILD_DIR)/target
@@ -122,6 +123,9 @@ $(BUILD_DIR)/entryevo_guidance_udp_test: src/entryevo_guidance_udp.cpp src/guida
 $(BUILD_DIR)/f54_most_test: src/f54_most.cpp src/f54_most.h src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp tests/f54_most_test.cpp | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/f54_most.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp tests/f54_most_test.cpp -o $@
 
+$(BUILD_DIR)/gear_screen_test: $(MOST_HOST_SOURCES) tests/gear_screen_test.cpp | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/f54_most_controller.cpp src/f54_most.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp tests/gear_screen_test.cpp -o $@
+
 $(BUILD_DIR)/f54_most_controller_test: $(MOST_HOST_SOURCES) tests/f54_most_controller_test.cpp | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/f54_most_controller.cpp src/f54_most.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp tests/f54_most_controller_test.cpp -o $@
 
@@ -169,3 +173,27 @@ check: test
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Round-14 probe modes (registry / vehicle / timing / palette) against a fake HUD.
+probe-measure-test: | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC -shared tests/fake_hud_vmostclient.c -o $(BUILD_DIR)/libfake_hud_vmostclient.so
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Isrc $(PROBE_SOURCES) -ldl -pthread -o $(BUILD_DIR)/f54-most-probe-host
+	python3 tests/test_probe_measure.py
+
+# Gear screen fuzz: random guidance / gear / factory / refusal / silent-HUD events; the controller must never fail.
+# args: seeds allow_refuse allow_foreign allow_silent. (tests/guidance_diff_fuzz.cpp prints a trace to compare
+# against a build of the pre-gear controller: gear disabled must stay byte-identical.)
+gear-fuzz: | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -std=c++11 -O1 src/f54_most_controller.cpp src/f54_most.cpp src/f54_hud.cpp src/acquisition_session.cpp src/guidance_model.cpp tests/gear_fuzz.cpp -o $(BUILD_DIR)/gear_fuzz
+	$(BUILD_DIR)/gear_fuzz 1000 1 1 1 | tail -n 1 | grep "failed=0 " 
+
+# The iAP2 route-guidance parser the forwarder is built with (nivanikov, PolyForm Noncommercial 1.0.0; see
+# THIRD_PARTY_NOTICES.md). Not kept in this repository: fetched at the reviewed commit.
+reference:
+	[ -d reference/EntryNav2-CarPlay-Cluster ] || git clone https://github.com/nivanikov/EntryNav2-CarPlay-Cluster reference/EntryNav2-CarPlay-Cluster
+	git -C reference/EntryNav2-CarPlay-Cluster checkout -q ffee205de7e48e8f72d490932660980b35f077a2
+
+# Everything the HUD screens are checked with on the host. ("make test" also runs the packaging tests of the CarPlay
+# preload candidate this repository started from; they need files that were never part of it.)
+hud-test: $(TEST_BINS) probe-measure-test gear-fuzz
+	@for test_bin in $(TEST_BINS); do ./$$test_bin || exit $$?; done

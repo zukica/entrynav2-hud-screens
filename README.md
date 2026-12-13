@@ -1,154 +1,174 @@
-# EntryEvo CarPlay Guidance（MINI F54 原厂 HUD 导航投射）
+# EntryNav2 HUD screens
 
-> **重要限制：本项目目前仅支持原厂抬头显示（HUD，MOST `0x82/0x00`），不可在仪表（6WB 液晶仪表 / `0x82/0x02` / FPK）上运行。**
-> 代码层已明确拒绝向 `0x82/0x02` 仪表通道发送数据；请勿在无原厂 HUD 的车辆上部署。
+![The HUD screens: speed from the car, then drive mode, rev band, gear and a blinking indicator arrow](docs/banner.png)
 
-> **非商业许可声明**：本项目为个人学习、技术研究与自车非商业使用工程，参考了多个 PolyForm Noncommercial 1.0.0 开源项目（详见文末与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)），**严禁用于任何商业用途**。
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-buy%20me%20a%20coffee-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/zukica)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub-sponsor-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/zukica)
 
-将 iPhone CarPlay 实时导航引导（**原厂风路口略缩图、环岛与多岔路拓扑、左侧胶囊接近倒数条、距离/单位、将要驶入的中英文路名、多车道指引箭头、白天绿/夜间橙自动切换**）实时投射到 **MINI F54（EntryNav2 / EntryEvo）** 原厂光学抬头显示（MOST FBlock `0x82` / Inst `0x00` `HUDTerminal`）。
+Gear, a rev band, the drive mode and the turn indicators on the factory head-up display of a BMW with the
+**EntryNav2** head unit, plus an iDrive app to switch each of them on and off. CarPlay turn-by-turn arrows on the HUD
+keep working alongside.
 
----
+Everything is drawn by the head unit over MOST, into the area the instrument cluster lends to navigation. Nothing in
+the cluster is coded or flashed, and no factory file on the head unit is replaced.
 
-## 一、核心功能与原厂还原细节
+*The picture is an illustration drawn from the real layout code (`tools/banner.py`), not a photo. The speed is the
+car's own; everything right of it is this project.*
 
-- **原厂三层矢量路口略缩图**：基于 CarPlay `0x5202` 下发的 `JunctionType`、`JunctionElementAngles[]` 与 `ExitAngle`，按三层叠画法绘制原厂风格道路切片——外圈原厂高亮色镶边、内部深灰路面、中心粗白实心行驶箭头，支持普通转弯、多岔路口及环岛。
-- **白天绿 / 夜间橙硬件自动切换**：道路外边框直接调用 MINI F54 HUD 原生硬件调色板索引 `5`，白天自动呈现原厂黄绿色，夜间随全车仪表灯光自动切换为琥珀橙色，无需软件手动判断昼夜。
-- **原厂竖直胶囊接近倒数条**：进入路口前 500 m（或当前路段更短时按实际路段长度）时，在画面左侧显示细灰圆角胶囊外框与顶部对齐的亮白实心倒数柱，随剩余距离平滑缩减。
-- **底部多车道指引共存**：实时解析 `0x5204` 车道信息；有车道指引时上方自动紧凑排布胶囊倒数条与路口略缩图，下方全宽显示多车道组合箭头（推荐车道亮白、非推荐车道暗灰），无车道信息时自动恢复大尺寸路口布局。
-- **将要驶入路名优先与异常容错**：优先显示 `AfterManeuverRoadName`（将要驶入道路名称），缺失时回退当前路名；增量合并 `0x5201` 状态以保留长直路及快速路出口的车道信息；遇到 CarPlay 施工/事故等路况弹窗时保持引导缓存（25 秒防抖保护），不中断 HUD 显示。
+> **Status: a hobby project, running in one car.** Every number below was measured on that car. Yours may differ:
+> see [Calibration](#calibration). Noncommercial use only, see [Licence](#licence).
 
----
+## What you get
 
-## 二、核心原理与系统架构
-
-本项目采用 **Hook 采集 + 独立守护进程渲染** 的两段式解耦架构，避免阻塞原厂 `CARPLAY` 主进程：
-
-### 1. iAP2 协议注入与会话安全捕获（`libentryevo_guidance.so`）
-- **无损符号拦截**：通过 `LD_PRELOAD` 拦截原厂 `CARPLAY` 进程中的 `CinemoCreateIAP`、`NmeIAP2Message::Encode` 与 `NmeIAP2Message::Decode`。
-- **严格声明重建与原生订阅**：在 `0x1D01 (IdentificationInformation)` 中严格校验并补齐 `0x001E`（RouteGuidanceDisplayComponent）及 `0x0006` / `0x0007` 声明；收到 `0x1D02` 后由独立可 `join` 后台线程按会话代际租约调用车机原生 `StartRouteGuidanceUpdates`，杜绝重连后的陈旧指针风险。
-- **非阻塞本地转发**：解析 `0x5201` / `0x5202` / `0x5204` 后编码为容量受限、UTF-8 安全的紧凑数据报，通过本地 UDP 异步发送给渲染守护进程。
-
-### 2. 原生 MOST Packetizer 矢量渲染（`entryevo-guidance-forwarder`）
-- **运行时动态加载原厂库**：通过 `dlopen` 加载车机自带的 `libvmostclient.so`，无需在仓库中存放或静态链接任何车机闭源库。
-- **实车验证的 Packetizer 通道**：采用 `channel = 2`（MOST Packetizer）+ `op = 6`（`StartResultAck`）+ `vmostMostPacketizerFlush(0x0101, 0x82, 0x00, 0x0300, 0)` 及 `0xF1/0x06` 状态维护，向 `0x82/0x00` `HUDTerminal`（`120×72` 画布，handles `1..6`）推送 UTF-16BE 文本与 `0x021D` 矢量多边形。
-- **双缓冲与原厂导航优先**：通过 `SwitchVisibility (0x020E)` 在缓冲 `5`/`6` 之间无闪烁切换；检测到原厂导航活跃时自动让权，导航结束或 CarPlay 断连时自动清屏，不残留箭头。
-
-```text
-┌──────────────────────┐    iAP2 (0x1D01/0x1D02/0x5200..0x5204)    ┌──────────────────────────────────┐
-│    iPhone CarPlay    │ ────────────────────────────────────────► │ /opt/app/usr/MediaPlayer/bin/    │
-│ (Apple 地图 / 高德等) │ ◄──────────────────────────────────────── │ CARPLAY + libentryevo_guidance.so│
-└──────────────────────┘      0x1D01 注入 0x001E + StartRGD        └────────────────┬─────────────────┘
-                                                                                    │
-                                            会话代际安全封装                         │ 本地 UDP (非阻塞)
-                                            (转向/路名/路口拓扑/车道)                ▼
-┌──────────────────────┐    MOST 0x82/0x00 Packetizer (ch=2,op=6)  ┌──────────────────────────────────┐
-│  原厂光学 HUD (82/00) │ ◄──────────────────────────────────────── │   entryevo-guidance-forwarder    │
-│   ❌ 禁用 82/02 仪表   │   libvmostclient + PacketizerFlush       │ (状态机 + 矢量路口/胶囊/车道渲染)  │
-└──────────────────────┘                                           └──────────────────────────────────┘
+```
+          SPORT                 drive mode (COMFORT shows nothing)
+   ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄            rev band: white, amber near the redline
+  ▄
+ ▄      ◀   4   ▶               gear (P R N D 1-9), blinking amber arrows with the indicators
+▄
 ```
 
----
+- **Gear**: P, R, N, D or the gear number, in a slanted rounded digit.
+- **Rev band**: 12 cells, white up to a warning speed, amber above it. Past the shift speed the whole band and the
+  gear turn amber. This HUD has no red.
+- **Drive mode**: the word above the band. A mode you do not name is not shown.
+- **Turn indicators**: amber arrows beside the gear, blinking while the indicator is on.
+- **CarPlay turn arrows**: a route on the HUD takes the area over; the screens come back when it ends. Factory
+  navigation takes priority the same way.
+- **iDrive app "HUD"** in the Media menu: one switch each for Gear, Rev counter, Drive mode, Turn indicators and
+  CarPlay turn arrows. They apply within a second, no restart.
 
-## 三、工程结构
+## What you need
 
-```text
-entryevo-carplay-guidance/
-├── Makefile                                # 宿主机单元测试 + Zig ARMv7 交叉编译 + ELF/GLIBC 门禁
-├── README.md                               # 项目说明（本文件）
-├── THIRD_PARTY_NOTICES.md                  # 上游参考项目版权与许可声明
-├── abi/                                    # ARM32 Cinemo ABI 与 iAP2 帧结构参考模型
-├── src/
-│   ├── carplay_preload.cpp                 # LD_PRELOAD 入口（CinemoCreateIAP / Encode / Decode Hook）
-│   ├── carplay_hook_bridge.*               # 回调桥接与异常隔离
-│   ├── native_session_manager.*            # 全局单调会话代际、对象租约与延迟释放
-│   ├── native_subscription_pump.*          # 后台可 join 订阅重试泵
-│   ├── identify_rgd_builder.*              # 严格 0x1D01 Group 30 声明重建（fail-closed）
-│   ├── rgd_guidance_adapter.*              # iAP2 0x5201 / 0x5202 / 0x5204 解析与状态缓存
-│   ├── guidance_datagram.*                 # 容量受限、UTF-8 安全的本地数据报编解码
-│   ├── entryevo_guidance_forwarder.cpp     # 独立 MOST HUD 渲染守护进程
-│   ├── entryevo_vmost.*                    # libvmostclient 动态加载与 PacketizerFlush 封装
-│   ├── f54_most.*                          # 0x82/0x00 HUDTerminal 编码、三层路口/胶囊条/车道矢量绘制
-│   ├── f54_most_controller.*               # 帧去重、双缓冲切换、原厂导航退让与清屏状态机
-│   └── f54_most_probe.cpp                  # 独立 HUD 探测与点亮诊断工具
-├── tests/                                  # 主机端 C++ / Python 单元测试套件
-├── tools/                                  # 车机只读调研、ELF/GLIBC 检查与离线分析脚本
-└── dist/entryevo-guidance-persist/         # 预编译 ARMv7 二进制与无损常驻安装/卸载脚本
+- A BMW with the EntryNav2 head unit (Linux, Jacinto 6) and the factory HUD, with the HUD on MOST as FBlock `0x82`.
+- Root SSH to the head unit over ENET (`169.254.1.0` on this car).
+- For CarPlay arrows only: [entry-carplay](https://github.com/deathwalker80/entry-carplay) with its HUD hook, which
+  sends the phone's route guidance to `127.0.0.1:42043`. The gear, rev, mode and indicator screens need none of it.
+
+## Install
+
+**New to this? Follow the [step-by-step tutorial](TUTORIAL.md):** cable, connection check, install, the iDrive app,
+tuning to your car, troubleshooting and removal.
+
+The short version, car parked, ENET cable in, ignition on:
+
+```sh
+cd install
+bash send.sh check                  # can I reach the head unit? changes nothing
+bash send.sh install_hud_app.sh     # screens + iDrive app; reboots the head unit
 ```
 
----
+`send.sh` runs on your computer (macOS or Linux): it finds the cable's address, copies the folder to the unit with
+the options its old SSH server needs, and runs the script you name there.
 
-## 四、已验证平台与兼容性
+| Script | What it does |
+|---|---|
+| `install_hud_app.sh` | Forwarder, service and the iDrive app. Reboots the unit (iDrive reads plugins at start). |
+| `install_hud.sh` | Forwarder and service only, no reboot. Arguments replace the options in `entry-hud.service`. |
+| `install_hud_app.sh remove` | Removes the iDrive app only. |
+| `uninstall_hud.sh` | Removes everything this repository installs. Reboots. |
+| `ruler.sh` | Calibration grid, see below. |
+| `send.sh log` | The forwarder's last log lines. |
 
-| 项目 | 实车验证规格 |
-| :--- | :--- |
-| **车辆 / 主机** | 2022 MINI F54 · EntryNav2（EntryEvo，Linux ARMv7，无线 CarPlay） |
-| **系统 / ABI** | `arm-linux-gnueabihf`，目标兼容 `GLIBC_2.4`（车机实测 `libc-2.15.so`） |
-| **支持显示终端** | ✅ **仅支持原厂抬头显示 HUD（MOST `0x82/0x00`，`120×72` 画布）** |
-| **仪表支持情况** | ❌ **不支持 6WB 液晶仪表 / `0x82/0x02` / FPK，不可在仪表上运行** |
-| **导航 App** | Apple 地图（全功能含 `0x5204` 车道、路口拓扑与接近倒数）；其他支持 CarPlay RGD 的地图 App 视其下发字段而定 |
+It installs `/opt/entry-carplay/entryevo-guidance-forwarder`, `/etc/systemd/system/entry-hud.service`, the plugin in
+`/opt/hmi/data/ro/Plugins/EntryHud`, switch files in `/var/local/data/EntryHud`, and one line in
+`/usr/local/etc/RSTM_BlackList.conf` so that a failing service does not restart the head unit.
 
----
+**Not yet tried:** a first install on a unit that has never had entry-carplay. On the development car these scripts
+have only run as updates. Read the output the first time; `uninstall_hud.sh` undoes it.
 
-## 五、本地测试与交叉编译
+## Calibration
 
-### 运行宿主机单元测试
-```bash
-make build/rgd_f54_end_to_end_test build/guidance_candidate_test build/f54_most_test build/f54_most_controller_test build/f54_most_sink_test
-./build/rgd_f54_end_to_end_test && ./build/guidance_candidate_test && ./build/f54_most_test && ./build/f54_most_controller_test && ./build/f54_most_sink_test
+The options live in `install/entry-hud.service`; pass your own to `install_hud.sh` to change them.
+
+| Option | Meaning | Measured on this car |
+|---|---|---|
+| `--gear` | Show the gear when no route is on the HUD. | P, R, N, D confirmed |
+| `--revs=MAX,WARN,SHIFT` | Band full at MAX rpm, amber from WARN, all amber from SHIFT. | `6000,5000,5600` |
+| `--mode=N:NAME,...` | Name the drive-mode numbers to show. Default: 4 SPORT, 5 SPORT+, 7 ECO PRO. | 3 = COMFORT, 4 = SPORT confirmed; 5 and 7 not |
+| `--turn=L,R,B` | Indicator values for left, right, both. Default `1,2,3`. | confirmed |
+| `--visible=W,H` | The part of the 126 x 77 picture the windscreen really shows. | `117,73` |
+
+- **Finding your numbers**: `/tmp/entryevo-guidance-forwarder.log` on the unit prints `drive mode value: n` and
+  `indicator value: n` as they change.
+- **Finding your visible window**: `bash send.sh ruler.sh` draws a grid for 30 seconds, a line every 10 pixels with
+  amber lines at 50 and 100. Photograph it from the driving position and count the lines.
+- The mode word is drawn from polygons, with the letters `S P O R T E C +` only.
+
+## What the HUD allows
+
+Measured, so you do not have to:
+
+- **Colours**: white, grey and amber. No red, green or blue.
+- **Speed**: about four pictures a second, however small the change.
+- **Area**: the cluster reports 23 drawing surfaces, up to 250 x 116. With its navigation layout only one spot shows
+  on the glass: the 126 x 77 picture right of the speed, of which about 117 x 73 is visible. The speed itself cannot
+  be drawn over.
+- The cluster's phone and media lists use a second, wider layout (two text lines of 184 x 17). How the head unit
+  switches it on is not known yet.
+- **MOST**: HUDTerminal `0x82/00`; vehicle data is polled from FBlock `0x05/00`: gear `0x228`, engine speed `0xCD0`
+  (rpm x 4), drive mode `0xC73`, indicators `0xCCA`.
+
+## Build
+
+Host tests need a C++11 compiler and Python 3:
+
+```sh
+make reference      # fetches the third-party iAP2 parser at a pinned commit
+make hud-test       # unit tests, a 1000-seed fuzz of the MOST conversation, the probe against a fake HUD
 ```
 
-### 交叉编译 ARMv7 车机产物
-需准备 `zig`（实测 `0.17.1`）以及 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中列出的 `reference/EntryNav2-CarPlay-Cluster/rgd/iap2_rgd.c` 解析器依赖：
-```bash
-make build/target/libentryevo_guidance.so build/target/entryevo-guidance-forwarder build/target/f54-most-probe
+The head unit's programs are cross-built with [zig](https://ziglang.org) 0.17 (target `arm-linux-gnueabihf`, glibc 2.15):
+
+```sh
+make ZIG=zig build/target/entryevo-guidance-forwarder build/target/f54-most-probe
 ```
-构建流程会自动运行 `tools/inspect_elf.py` 校验 `ELF32 ARM` 格式与 `GLIBC <= 2.15` 符号版本门禁。
 
----
+The iDrive plugin needs GCC 4.6/4.7 for `arm-linux-gnueabihf` and link stubs of the HMI's two framework libraries,
+as in the toolchain of [EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto):
 
-## 六、无损常驻部署（不修改只读根分区）
-
-预编译产物与脚本位于 [`dist/entryevo-guidance-persist/`](dist/entryevo-guidance-persist/)。
-常驻机制复用车机原厂可写分区 `/opt/app/cisu` 与 `aufs_mount.sh` 的 `UpdateLayer1` 叠层，**无需将系统根分区 `/` 挂载为读写（`rw`）**，最大限度降低变砖风险。
-
-> **安全提示**：操作前请保持车辆静止并开启点火（ACC/ON），切勿在行驶中操作终端。
-
-### 1. 上传并安装（macOS / Linux 终端）
-```bash
-cd dist
-ssh root@169.254.1.0 "mkdir -p /tmp/entryevo-guidance-persist"
-scp entryevo-guidance-persist/* root@169.254.1.0:/tmp/entryevo-guidance-persist/
-ssh root@169.254.1.0 "sh /tmp/entryevo-guidance-persist/install-persist.sh"
+```sh
+cd hmiapp && sh build.sh <sdk> ../build/hmiapp && python3 make_db.py res ../build/hmiapp
 ```
-*(说明：先 `mkdir -p` 再复制文件可避免 macOS 新版 OpenSSH `scp -r` 的 SFTP `realpath` 报错。)*
 
-### 2. 重启车机生效
-长按音量旋钮约 25–30 秒重启主机（或锁车休眠后重新上电），即可自动生效。
+No BMW file is part of this repository, and none is needed to run the tests.
 
-### 3. 查看状态 / 临时禁用 / 一键卸载回滚
-- **查看运行状态**：
-  ```bash
-  ssh root@169.254.1.0 "sh /opt/app/cisu/entryevo-guidance/status-persist.sh"
-  ```
-- **临时禁用（保留文件，下次重启按原厂启动）**：
-  ```bash
-  ssh root@169.254.1.0 "touch /opt/app/cisu/entryevo-guidance/disabled && sync"
-  ```
-- **一键完全卸载恢复原厂**：
-  ```bash
-  ssh root@169.254.1.0 "sh /opt/app/cisu/entryevo-guidance/uninstall-persist.sh"
-  ```
+## Layout
 
----
+| Path | |
+|---|---|
+| `src/f54_most*.{h,cpp}` | Drawing calls, the screen layout, and the controller that shares the HUD with guidance. |
+| `src/entryevo_guidance_forwarder.cpp` | The program on the unit: options, switches, CarPlay guidance input. |
+| `src/f54_most_probe.cpp` | Measuring tool: surfaces, test cards, the ruler grid. |
+| `tests/gear_screen_test.cpp`, `tests/gear_fuzz.cpp` | The screens against a fake car; the fuzz. |
+| `hmiapp/` | The iDrive app. |
+| `install/` | Ready-built files and the scripts that install them. |
+| `dist/`, `UPSTREAM_README.md` | The upstream project's own package and README, unchanged. |
 
-## 七、致谢与非商业开源许可
+## Safety
 
-本项目在协议分析、iAP2 RGD 解析与 MOST HUDTerminal 交互上参考并致谢以下开源项目（详细版权与 Required Notice 见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）：
+Install and calibrate parked. A HUD is in your line of sight: keep what it shows quiet. The forwarder stops drawing
+and waits 30 seconds if the cluster refuses three pictures in a row, and steps aside whenever the car's own
+navigation uses the HUD.
 
-- [nivanikov/EntryNav2-CarPlay-Cluster](https://github.com/nivanikov/EntryNav2-CarPlay-Cluster)（EntryNav2 CarPlay RGD 获取与 `iap2_rgd.c` 解析器参考）
-- [Jiraiya43/EntryNav2-Android-Auto](https://github.com/Jiraiya43/EntryNav2-Android-Auto)（EntryNav2 `vmost` 传输与 F 系 MOST 模型参考）
-- [st1ng/nbtevo-carplay-advanced](https://github.com/st1ng/nbtevo-carplay-advanced)（MINI F54 MOST `HUDTerminal` 协议、调色板索引与布局参考）
+## Credits
 
-上述参考项目及本项目均遵循 **PolyForm Noncommercial License 1.0.0**：
-- **允许**：个人学习、技术研究、代码审阅、自车非商业使用与非商业二次开发（须保留完整版权与 Required Notice）。
-- **严禁商用**：禁止任何个人或商业机构将本项目源码、脚本或编译产物用于收费刷机/安装、硬件或软件盒子打包售卖等任何商业用途。
+This repository continues [Stratosphere08/entryevo-entrynav2-carplay-HUD](https://github.com/Stratosphere08/entryevo-entrynav2-carplay-HUD),
+which found how to draw on the HUD over MOST from EntryNav2, with its history kept. The iDrive app stands on
+[Jiraiya43](https://github.com/Jiraiya43/EntryNav2-Android-Auto)'s app framework by way of
+[entry-carplay](https://github.com/deathwalker80/entry-carplay). The idea of a sport HUD comes from
+[nbtevo-hud-sport](https://github.com/ronpyvn/nbtevo-hud-sport). Details and required notices:
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Support
+
+If this made your HUD more useful, you can [buy me a coffee on Ko-fi](https://ko-fi.com/zukica) or
+[sponsor me on GitHub](https://github.com/sponsors/zukica). The projects under [Credits](#credits) did the
+groundwork; consider supporting them too.
+
+## Licence
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md), like the projects it builds on. Personal, research and hobby use is
+welcome. Selling it, or installing it for money, is not allowed.
+
+Not affiliated with or endorsed by BMW. Use at your own risk.

@@ -20,6 +20,22 @@ const std::uint64_t kMinBatchGapMs = 80;
 const std::uint64_t kOemHoldMs = 15000;
 const std::uint64_t kEchoWindowMs = 3000;
 const unsigned kMissedLimit = 5;
+const std::uint64_t kGearPollMs = 250;    // the HUD redraws about 4 times a second
+const std::uint64_t kRevPollMs = 100;     // EngineSpeed2 changes about every 100 ms
+const std::uint64_t kRevStaleMs = 1000;
+const std::uint64_t kModePollMs = 1000;
+const std::uint64_t kTurnPollMs = 200;
+// The arrow stays this long after the last "indicating" answer: steady through
+// the lamp's off phase if the car reports each blink, and through a lost answer.
+const std::uint64_t kTurnHoldMs = 900;
+const std::uint64_t kTurnBlinkMs = 400;  // one redraw per half period: within the HUD's ~4 a second
+const std::uint64_t kModeStaleMs = 5000;
+const int kRevHysteresisRpm = 60;         // no redraw while the revs only wobble
+const std::uint64_t kGearStaleMs = 3000;  // no GearBox answer this long: gear unknown
+const unsigned kGearFailureLimit = 3;
+const std::uint64_t kGearPauseMs = 30000;  // after 3 failed gear batches
+const std::uint64_t kGearOwedMs = 3000;    // how long late gear answers are waited for
+const std::uint64_t kGearSettleMs = 200;   // last answer in, Packetizer RxComplete not seen
 
 bool drawing_function(std::uint16_t function) {
   return (function >= 0x0200 && function <= 0x022b) ||
@@ -81,8 +97,8 @@ bool F54MostController::submit(const F54DisplayFrame& frame) {
   if (frame.kind == F54FrameKind::kClear) {
     // Allow a startup kClear probe in kIdle to kick off Registry + 0xC04
     // discovery so layout_.output_enabled becomes true without drawing.
-    if (phase_ != F54MostPhase::kIdle && !drawn_ && !have_pending_ &&
-        batch_ != Batch::kDraw) {
+    if (phase_ != F54MostPhase::kIdle && !drawn_ && !gear_dirty_ &&
+        !have_pending_ && batch_ != Batch::kDraw && batch_ != Batch::kGear) {
       return true;
     }
   } else if (drawn_ && !have_pending_ && batch_ == Batch::kNone &&
@@ -142,6 +158,7 @@ bool F54MostController::send_packetizer_batch(
       layout_.reason = "vmostMostMsgSend(ch=2) rc=" + std::to_string(rc);
       return false;
     }
+    ++outstanding_;
     if (recent_.size() >= 64) recent_.pop_front();
     recent_.push_back(RecentCall(term.instance, c, now_ms));
   }
@@ -159,6 +176,8 @@ void F54MostController::start_probe(std::uint64_t now_ms) {
   batch_ack_ = false;
   batch_complete_ = false;
   batch_refused_ = false;
+  gear_done_at_ = 0;
+  gear_rxc_ = false;
   batch_sent_at_ = now_ms;
   last_send_at_ = now_ms;
 
@@ -202,6 +221,8 @@ void F54MostController::start_draw(const F54DisplayFrame& frame,
   batch_ack_ = false;
   batch_complete_ = false;
   batch_refused_ = false;
+  gear_done_at_ = 0;
+  gear_rxc_ = false;
   batch_sent_at_ = now_ms;
   last_send_at_ = now_ms;
   active_frame_ = frame;
@@ -229,6 +250,8 @@ void F54MostController::start_clear(std::uint64_t now_ms) {
   batch_ack_ = false;
   batch_complete_ = false;
   batch_refused_ = false;
+  gear_done_at_ = 0;
+  gear_rxc_ = false;
   batch_sent_at_ = now_ms;
   last_send_at_ = now_ms;
   active_frame_ = pending_;
@@ -260,13 +283,69 @@ void F54MostController::on_message(const VmostMessage& message,
         message.data.data(), message.data.size(), kHudFblock, kHudInstanceKombi,
         &host2);
     terminals_[1].host = host2;
+    vehicle_host_ = 0;
+    (void)f54_registry_find_fblock(message.data.data(), message.data.size(),
+                                   kVehicleFblock, 0, &vehicle_host_);
     registry_received_ = true;
+    return;
+  }
+
+  if (message.fblock == kVehicleFblock) {
+    if (vehicle_host_ != 0 && message.function == kVehicleGearBox &&
+        message.operation == kMostOpStatus && !message.data.empty()) {
+      gear_now_ = f54_gear_glyph(message.data[0]);
+      gear_heard_at_ = now_ms;
+    } else if (vehicle_host_ != 0 && rev_max_ != 0 &&
+               message.function == kVehicleEngineSpeed &&
+               message.operation == kMostOpStatus && message.data.size() >= 2) {
+      const int rpm = ((message.data[0] << 8) | message.data[1]) / 4;
+      const int step = static_cast<int>(rev_max_) / kRevCells;
+      if (step > 0) {
+        // A cell lights when the revs are 60 over its start and goes out when
+        // they are 60 under it.
+        const int up = (rpm - kRevHysteresisRpm) / step;
+        const int down = (rpm + kRevHysteresisRpm) / step;
+        if (up > rev_now_) rev_now_ = up;
+        else if (down < rev_now_) rev_now_ = down;
+        if (rev_now_ > kRevCells) rev_now_ = kRevCells;
+        if (rev_now_ < 0) rev_now_ = 0;
+      }
+      if (rev_shift_ != 0) {
+        const int shift = static_cast<int>(rev_shift_);
+        if (rpm >= shift) rev_alert_ = true;
+        else if (rpm < shift - 2 * kRevHysteresisRpm) rev_alert_ = false;
+      }
+      rev_heard_at_ = now_ms;
+    } else if (vehicle_host_ != 0 && !mode_names_.empty() &&
+               message.function == kVehicleDynamic &&
+               message.operation == kMostOpStatus && !message.data.empty()) {
+      const unsigned v = message.data[0];
+      mode_value_ = static_cast<int>(v);
+      mode_now_ = v < mode_names_.size() ? mode_names_[v] : std::string();
+      mode_heard_at_ = now_ms;
+    } else if (vehicle_host_ != 0 && turn_on_ &&
+               message.function == kVehicleIndicate &&
+               message.operation == kMostOpStatus && !message.data.empty()) {
+      const int v = message.data[0];
+      turn_value_ = v;
+      const int arrows = v == turn_both_ ? 3 : v == turn_left_ ? 1 : v == turn_right_ ? 2 : 0;
+      if (arrows != 0) {
+        if (turn_now_ == 0) turn_since_ = now_ms;
+        turn_now_ = arrows;
+        turn_seen_at_ = now_ms;
+      }
+    }
     return;
   }
 
   // Packetizer status events on 0xF1/0x06:
   //   fkt=0x001: TxStatusSts (data[0]==1 => delivered)
   //   fkt=0x005: RxCompleteSts (all responses in this burst received)
+  if (message.fblock == 0xf1 && message.instance == 0x06 && gear_batch()) {
+    // Not a completion signal here: it may belong to the batch before.
+    if (message.function == 0x005) gear_rxc_ = true;
+    return;
+  }
   if (message.fblock == 0xf1 && message.instance == 0x06 &&
       batch_ != Batch::kNone) {
     if (message.function == 0x001 && !message.data.empty() &&
@@ -317,11 +396,35 @@ void F54MostController::on_message(const VmostMessage& message,
   if (message.operation <= 8) {
     if (drawing_function(message.function) && !ours(message, now_ms)) {
       foreign_until_ = now_ms + kOemHoldMs;
+      if (message.function == kHudSetVisibility && message.data.size() >= 3 &&
+          message.data[0] == (term.handles.frame >> 8) &&
+          message.data[1] == (term.handles.frame & 0xff)) {
+        oem_frame_up_ = message.data[2] != 0;
+      }
+      // The factory side now owns the picture: our glyph is gone or painted
+      // over, and must be neither cleared nor assumed to be still there.
+      if (gear_dirty_) gear_forget(false);
     }
     return;
   }
 
+  // From here on: one of the HUD's answers (op > 8).
+  if (outstanding_ != 0) --outstanding_;
+  if (!gear_batch() && gear_swallow_ != 0) {
+    if (now_ms < gear_swallow_until_) {
+      --gear_swallow_;  // a late answer to a timed-out gear batch: nobody else's
+      return;
+    }
+    gear_swallow_ = 0;
+  }
   if (batch_ == Batch::kNone) return;
+  if (gear_batch()) {
+    if (message.operation == kMostOpErrorAck || message.operation == kMostOpError) {
+      batch_refused_ = true;
+    }
+    if (outstanding_ == 0 && gear_done_at_ == 0) gear_done_at_ = now_ms;
+    return;
+  }
 
   if (message.operation == kMostOpResultAck ||
       message.operation == kMostOpStatus ||
@@ -371,6 +474,33 @@ void F54MostController::finish_batch() {
     return;
   }
 
+  if (completed == Batch::kGear || completed == Batch::kGearClear) {
+    // Never stop() and never count toward missed_: a gear screen problem must
+    // not take the turn arrows down.
+    const bool ok = outstanding_ == 0 && !batch_refused_;
+    batch_refused_ = false;
+    gear_swallow_ = outstanding_;
+    gear_swallow_until_ = now_ + kGearOwedMs;
+    if (!ok) {
+      gear_failed(now_, completed == Batch::kGearClear);
+    } else if (completed == Batch::kGearClear) {
+      gear_forget(true);
+    } else {
+      gear_failures_ = 0;
+      gear_shown_ = gear_sending_;
+      rev_shown_ = rev_sending_;
+      mode_shown_ = mode_sending_;
+      turn_shown_ = turn_sending_;
+      gear_dirty_ = true;
+      for (int i = 0; i < 2; ++i) {
+        if (terminals_[i].present) {
+          terminals_[i].visible_buffer = terminals_[i].next_visible_buffer;
+        }
+      }
+    }
+    return;
+  }
+
   if (batch_refused_) {
     batch_refused_ = false;
     layout_.reason = "MOST HUDTerminal refused Packetizer batch";
@@ -389,6 +519,9 @@ void F54MostController::finish_batch() {
   missed_ = 0;
   if (completed == Batch::kDraw) {
     drawn_ = true;
+    gear_shown_ = 0;
+    rev_shown_ = -1;
+    gear_dirty_ = false;  // guidance painted over it
     last_frame_ = active_frame_;
     for (int i = 0; i < 2; ++i) {
       if (terminals_[i].present) {
@@ -397,6 +530,10 @@ void F54MostController::finish_batch() {
     }
   } else if (completed == Batch::kClear) {
     drawn_ = false;
+    gear_shown_ = 0;
+    rev_shown_ = -1;
+    gear_dirty_ = false;
+    oem_frame_up_ = false;  // the frame is hidden now, whoever asked for it
     for (int i = 0; i < 2; ++i) {
       if (terminals_[i].present) {
         terminals_[i].visible_buffer = 0;
@@ -424,8 +561,14 @@ void F54MostController::tick(std::uint64_t now_ms) {
   if (batch_ != Batch::kNone) {
     const std::uint64_t timeout =
         (batch_ == Batch::kProbe) ? kProbeTimeoutMs : kBatchAckTimeoutMs;
-    if (batch_complete_ || batch_refused_ ||
-        (now_ms - batch_sent_at_ >= timeout)) {
+    // A gear batch survives a refusal, so it stays the current batch until
+    // every one of its answers is in (see the accounting in on_message).
+    const bool done =
+        gear_batch()
+            ? gear_done_at_ != 0 &&
+                  (gear_rxc_ || now_ms - gear_done_at_ >= kGearSettleMs)
+            : batch_complete_ || batch_refused_;
+    if (done || (now_ms - batch_sent_at_ >= timeout)) {
       finish_batch();
     }
     if (stopped_ || batch_ != Batch::kNone) return;
@@ -463,8 +606,31 @@ void F54MostController::tick(std::uint64_t now_ms) {
       break;
 
     case F54MostPhase::kReady:
-      if (!have_pending_) break;
+      poll_gear(now_ms);
       if (last_send_at_ != 0 && now_ms - last_send_at_ < kMinBatchGapMs) break;
+      if (!have_pending_) {
+        // Idle: the gear screen, unless guidance is on the HUD.
+        if (drawn_ || (!gear_enabled_ && !gear_dirty_)) break;
+        // Not while answers to an earlier batch are still on their way.
+        if (outstanding_ != 0) {
+          if (now_ms - last_send_at_ < kBatchAckTimeoutMs + kGearOwedMs) break;
+          outstanding_ = 0;  // those answers are not coming any more
+        }
+        // No glyph while the gear is unknown, the gear screen is paused, or
+        // the factory side is drawing / has its own frame on show.
+        // Switched off with a glyph still up: it is taken down below.
+        const bool allowed = gear_enabled_ && now_ms >= gear_pause_until_ &&
+                             now_ms >= foreign_until_ && !oem_frame_up_;
+        if (allowed && gear_now_ != 0 && something_to_show()) {
+          if (glyph_wanted() != gear_shown_ || rev_wanted() != rev_shown_ ||
+              mode_now_ != mode_shown_ || turn_wanted(now_ms) != turn_shown_) {
+            start_gear(glyph_wanted(), now_ms);
+          }
+        } else if (gear_dirty_ && now_ms >= foreign_until_) {
+          start_gear_clear(now_ms);  // take the old glyph down
+        }
+        break;
+      }
       if (now_ms < foreign_until_ && pending_.kind == F54FrameKind::kGuidance) {
         break;
       }
@@ -481,8 +647,163 @@ void F54MostController::tick(std::uint64_t now_ms) {
   }
 }
 
+void F54MostController::start_gear(char glyph, std::uint64_t now_ms) {
+  batch_ = Batch::kGear;
+  batch_ack_ = false;
+  batch_complete_ = false;
+  batch_refused_ = false;
+  gear_done_at_ = 0;
+  gear_rxc_ = false;
+  batch_sent_at_ = now_ms;
+  last_send_at_ = now_ms;
+  gear_sending_ = glyph;
+  rev_sending_ = rev_wanted();
+  mode_sending_ = mode_now_;
+  turn_sending_ = turn_wanted(now_ms);
+  gear_dirty_ = true;  // from here on something of the glyph may be on the HUD
+
+  for (int i = 0; i < 2; ++i) {
+    TerminalState& t = terminals_[i];
+    if (!t.present) continue;
+    std::uint16_t next_buf = t.visible_buffer;
+    const std::vector<F54MostCall> calls = f54_gear_frame_calls(
+        t.handles, t.visible_buffer, &next_buf, glyph,
+        visible_w_ != 0 && visible_w_ < t.canvas_width
+            ? static_cast<std::uint16_t>(visible_w_) : t.canvas_width,
+        visible_h_ != 0 && visible_h_ < t.canvas_height
+            ? static_cast<std::uint16_t>(visible_h_) : t.canvas_height,
+        rev_sending_ < 0 ? -1 : rev_sending_ % 100,
+        rev_sending_ >= 100 ? 0
+        : rev_max_ != 0 ? static_cast<int>(rev_warn_ * kRevCells / rev_max_)
+                        : kRevCells,
+        mode_sending_, turn_sending_);
+    t.next_visible_buffer = next_buf;
+    if (!send_packetizer_batch(t, calls, now_ms)) {
+      // A send failure here is the transport itself: same as for guidance.
+      stop();
+      return;
+    }
+  }
+}
+
+void F54MostController::start_gear_clear(std::uint64_t now_ms) {
+  batch_ = Batch::kGearClear;
+  batch_ack_ = false;
+  batch_complete_ = false;
+  batch_refused_ = false;
+  gear_done_at_ = 0;
+  gear_rxc_ = false;
+  batch_sent_at_ = now_ms;
+  last_send_at_ = now_ms;
+
+  for (int i = 0; i < 2; ++i) {
+    TerminalState& t = terminals_[i];
+    if (!t.present) continue;
+    const std::vector<F54MostCall> calls =
+        f54_clear_frame_calls(t.handles, t.visible_buffer);
+    if (!send_packetizer_batch(t, calls, now_ms)) {
+      stop();
+      return;
+    }
+  }
+}
+
+int F54MostController::turn_wanted(std::uint64_t now_ms) const {
+  if (turn_now_ == 0) return 0;
+  return ((now_ms - turn_since_) / kTurnBlinkMs) % 2 == 0 ? turn_now_ : 0;
+}
+
+// Asks Vehicle 05/00 for GearBox and, with the rev band on, EngineSpeed2
+// (Get = read; the car does not notify them). A Get that cannot be sent is just
+// a missed poll: the stale rules cover it.
+void F54MostController::poll_gear(std::uint64_t now_ms) {
+  if (!gear_enabled_ || vehicle_host_ == 0) return;
+  if (gear_now_ != 0 && now_ms - gear_heard_at_ >= kGearStaleMs) gear_now_ = 0;
+  if (now_ms - rev_heard_at_ >= kRevStaleMs) {
+    rev_now_ = 0;
+    rev_alert_ = false;
+  }
+  if (mode_value_ >= 0 && now_ms - mode_heard_at_ >= kModeStaleMs) {
+    mode_now_.clear();
+    mode_value_ = -1;
+  }
+  const bool gear_due = gear_asked_at_ == 0 || now_ms - gear_asked_at_ >= kGearPollMs;
+  const bool rev_due = rev_max_ != 0 &&
+                       (rev_asked_at_ == 0 || now_ms - rev_asked_at_ >= kRevPollMs);
+  if (turn_now_ != 0 && now_ms - turn_seen_at_ >= kTurnHoldMs) turn_now_ = 0;
+  const bool turn_due = turn_on_ &&
+                        (turn_asked_at_ == 0 || now_ms - turn_asked_at_ >= kTurnPollMs);
+  const bool mode_due = !mode_names_.empty() &&
+                        (mode_asked_at_ == 0 || now_ms - mode_asked_at_ >= kModePollMs);
+  if (!gear_due && !rev_due && !mode_due && !turn_due) return;
+  if (!vehicle_shadowed_) {
+    if (transport_.shadow(kVehicleFblock, 0, true) != 0) {
+      gear_asked_at_ = now_ms;  // try again at the gear pace
+      return;
+    }
+    vehicle_shadowed_ = true;
+  }
+  if (gear_due) {
+    gear_asked_at_ = now_ms;
+    ask_vehicle(kVehicleGearBox);
+  }
+  if (rev_due) {
+    rev_asked_at_ = now_ms;
+    ask_vehicle(kVehicleEngineSpeed);
+  }
+  if (mode_due) {
+    mode_asked_at_ = now_ms;
+    ask_vehicle(kVehicleDynamic);
+  }
+  if (turn_due) {
+    turn_asked_at_ = now_ms;
+    ask_vehicle(kVehicleIndicate);
+  }
+}
+
+void F54MostController::ask_vehicle(std::uint16_t function) {
+  VmostMessage get;
+  get.address = vehicle_host_;
+  get.fblock = kVehicleFblock;
+  get.instance = 0;
+  get.function = function;
+  get.operation = kMostOpGet;
+  get.channel = kMostControlChannel;
+  (void)transport_.send(get);
+}
+
+// A gear batch or gear clear was refused or not answered. Three in a row: no
+// gear screen for 30 s; if it was the clear that failed, also stop tracking a
+// glyph the HUD will not let us take down.
+void F54MostController::gear_failed(std::uint64_t now_ms, bool was_clear) {
+  if (++gear_failures_ < kGearFailureLimit) return;
+  gear_failures_ = 0;
+  gear_pause_until_ = now_ms + kGearPauseMs;
+  if (was_clear) gear_forget(false);
+}
+
+// Stop tracking the glyph: it was cleared, the factory side took the picture
+// over, or the HUD will not let us clear it. visible_buffer is only reset after
+// an acknowledged clear; otherwise the next draw must still swap the old buffer
+// away.
+void F54MostController::gear_forget(bool cleared) {
+  gear_shown_ = 0;
+  rev_shown_ = -1;
+  mode_shown_.clear();
+  turn_shown_ = 0;
+  gear_dirty_ = false;
+  if (cleared) {
+    oem_frame_up_ = false;
+    for (int i = 0; i < 2; ++i) terminals_[i].visible_buffer = 0;
+  }
+}
+
 void F54MostController::shutdown() {
   if (stopped_) return;
+  if (vehicle_shadowed_) {
+    (void)transport_.shadow(kVehicleFblock, 0, false);
+    vehicle_shadowed_ = false;
+  }
   if (shadowed_) {
     (void)transport_.shadow(0xf1, 0x06, false);
     (void)transport_.shadow(kHudFblock, kHudInstanceKombi, false);

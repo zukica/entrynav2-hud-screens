@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<plugin>
+	<name>EntryHud</name>
+	<type>App</type>
+	<file>{pluginDir}/EntryHud</file>
+	<config>
+		<autoStart>yes</autoStart>
+		<dependencies>
+			<pluginAppConnector>
+				<type>Etch</type>
+				<id>213</id>
+				<asyncCallbacks>yes</asyncCallbacks>
+			</pluginAppConnector>
+		</dependencies>
+		<parameters>
+			<DescFile>{pluginDir}/EntryHud.xml</DescFile>
+			<TextDBFile>{pluginDir}/EntryHud_ALL_Texts.zip</TextDBFile>
+			<ImageDBFile>{pluginDir}/EntryHud_ALL_Images.zip</ImageDBFile>
+		</parameters>
+	</config>
+</plugin>

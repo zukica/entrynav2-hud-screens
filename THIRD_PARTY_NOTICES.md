@@ -33,3 +33,42 @@ Required Notice: Copyright (c) 2026 nivanikov - EntryNav2 CarPlay Cluster
 Licensed under PolyForm Noncommercial License 1.0.0. Consult upstream `LICENSE.md` and individual file headers before copying or adapting code. The reviewed snapshot is a fixed-commit archive without `.git` metadata; no upstream deployment or persistence script has been approved or run.
 
 Commercial use is outside these noncommercial grants unless separate permission is obtained.
+
+---
+
+# Added with the HUD screens (gear, rev band, drive mode, indicators, iDrive app)
+
+## entryevo-entrynav2-carplay-HUD (the base of this repository)
+
+Source: https://github.com/Stratosphere08/entryevo-entrynav2-carplay-HUD
+
+This repository continues from its commit `64e3a56` with that history kept. Everything outside `hmiapp/` and
+`install/` started as its code: the MOST HUDTerminal transport, the guidance forwarder, the probe and their tests.
+Its README, kept as `UPSTREAM_README.md`, places it under the PolyForm Noncommercial License 1.0.0.
+
+## EntryNav2-Android-Auto: the iDrive app framework in `hmiapp/`
+
+Source: https://github.com/Jiraiya43/EntryNav2-Android-Auto
+
+Required Notice: Copyright (c) 2026 Jiraiya43 - EntryNav2 (EntryEvo) Android Auto
+
+`hmiapp/bmw_framework.*`, `guard_file.hpp`, `mono_clock.hpp`, `posted_task.hpp`, `vtable_check.hpp`, `app_log.*` and
+the database format of `make_db.py` come from its `hmiapp/`, by way of entry-carplay. PolyForm Noncommercial
+License 1.0.0; each file keeps its own header.
+
+## entry-carplay
+
+Source: https://github.com/deathwalker80/entry-carplay
+
+Required Notice: Copyright (c) 2026 DeathWalkeR
+
+`hmiapp/hud_app.cpp` follows the shape of its `hmiapp/cp_app.cpp`; `hmiapp/build.sh` and `hmiapp/make_db.py` are
+adapted from its files of the same names. Those `hmiapp/` files carry PolyForm Noncommercial 1.0.0 headers; the rest of
+entry-carplay is GPL-3.0 and none of it is used here.
+
+## nbtevo-hud-sport
+
+Source: https://github.com/ronpyvn/nbtevo-hud-sport
+
+The idea of a rev band with the gear and the drive mode on the factory HUD comes from this project (NBT Evo). No
+code of it is used here: its drawing path is specific to NBT Evo.

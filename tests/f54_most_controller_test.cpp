@@ -23,6 +23,9 @@ class FakeVmostTransport : public entryevo::VmostTransport {
   bool include_kombi = true;
   bool answer_sizes = true;
   bool answer_draws = true;
+  bool include_vehicle = false;
+  int gear = -1;                 // GearBox answer, -1 = Vehicle stays silent
+  bool refuse_polygons = false;  // ErrorAck for AddPolygon
 
   std::vector<entryevo::VmostMessage> sent;
   int flush_count = 0;
@@ -51,7 +54,22 @@ class FakeVmostTransport : public entryevo::VmostTransport {
       if (include_kombi) {
         reply.data.insert(reply.data.end(), {0x01, 0x02, 0x82, 0x02});
       }
+      if (include_vehicle) {
+        reply.data.insert(reply.data.end(), {0x01, 0x00, 0x05, 0x00});
+      }
       inbox.push_back(reply);
+    } else if (message.fblock == 0x05) {
+      check(message.function == 0x0228 && message.operation == entryevo::kMostOpGet &&
+            message.channel == 0, "Vehicle is only ever asked: Get GearBox on the control channel");
+      if (gear >= 0) {
+        entryevo::VmostMessage reply;
+        reply.address = message.address;
+        reply.fblock = 0x05;
+        reply.function = 0x0228;
+        reply.operation = entryevo::kMostOpStatus;
+        reply.data = {static_cast<std::uint8_t>(gear)};
+        inbox.push_back(reply);
+      }
     } else if (message.fblock == 0x82 && message.function == 0x0c04 &&
                answer_sizes) {
       entryevo::VmostMessage reply;
@@ -68,7 +86,9 @@ class FakeVmostTransport : public entryevo::VmostTransport {
       reply.fblock = 0x82;
       reply.instance = message.instance;
       reply.function = message.function;
-      reply.operation = entryevo::kMostOpResultAck;
+      reply.operation = (refuse_polygons && message.function == 0x021d)
+                            ? entryevo::kMostOpErrorAck
+                            : entryevo::kMostOpResultAck;
       reply.data = message.data;
       inbox.push_back(reply);
     }
@@ -219,7 +239,114 @@ void test_startup_clear_probe_enables_layout() {
 
 }  // namespace
 
+std::uint64_t run(entryevo::F54MostController& ctrl, std::uint64_t t, int ms) {
+  for (int i = 0; i < ms / 20; ++i) { ctrl.tick(t); t += 20; }
+  return t;
+}
+
+unsigned vehicle_messages(const FakeVmostTransport& transport) {
+  unsigned n = 0;
+  for (const entryevo::VmostMessage& m : transport.sent) if (m.fblock == 0x05) ++n;
+  return n;
+}
+
+entryevo::F54DisplayFrame clear_frame() {
+  entryevo::F54DisplayFrame f;
+  f.kind = entryevo::F54FrameKind::kClear;
+  return f;
+}
+
+void test_gear_glyphs_and_calls() {
+  check(entryevo::f54_gear_glyph(1) == 'N' && entryevo::f54_gear_glyph(2) == 'R' &&
+        entryevo::f54_gear_glyph(3) == 'P' && entryevo::f54_gear_glyph(5) == '1' &&
+        entryevo::f54_gear_glyph(12) == '8', "GearBox values map to P R N and gears");
+  check(entryevo::f54_gear_glyph(0) == 0 && entryevo::f54_gear_glyph(4) == 0 &&
+        entryevo::f54_gear_glyph(14) == 0, "unknown GearBox values show nothing");
+  std::uint16_t next = 0;
+  const std::vector<entryevo::F54MostCall> calls = entryevo::f54_gear_frame_calls(
+      entryevo::f54_default_handles(), 5, &next, 'R', 126, 77);
+  unsigned polygons = 0;
+  for (const entryevo::F54MostCall& c : calls) {
+    if (c.function != entryevo::kHudAddPolygon) continue;
+    ++polygons;
+    check((c.data.size() == 22 || c.data.size() == 26) && c.data[0] == 0 && c.data[1] == 6,
+          "glyph goes into the hidden buffer, as 4- and 5-point pieces");
+    for (std::size_t i = 6; i + 3 < c.data.size(); i += 4) {
+      const unsigned x = (c.data[i] << 8) | c.data[i + 1], y = (c.data[i + 2] << 8) | c.data[i + 3];
+      check(x <= 126 && y <= 77, "glyph stays inside the 126x77 picture");
+    }
+  }
+  check(polygons == 11 && next == 6,
+        "R = five strokes, two round corners of two pieces, one square corner and a leg, into buffer B");
+  check(calls.size() >= 2 && calls[calls.size() - 2].function == entryevo::kHudSwitchVisibility &&
+        calls.back().function == entryevo::kHudSetVisibility && calls.back().data[1] == 1,
+        "gear batch ends with swap then show frame, as guidance does");
+  check(entryevo::f54_gear_frame_calls(entryevo::f54_default_handles(), 0, &next, 0, 126, 77).empty(),
+        "no glyph, no calls");
+}
+
+void test_gear_screen_yields_to_guidance() {
+  FakeVmostTransport transport;
+  transport.include_kombi = false;
+  transport.include_vehicle = true;
+  transport.gear = 3;
+  entryevo::F54MostController ctrl(transport);
+  ctrl.enable_gear(true);
+  check(ctrl.submit(clear_frame()), "startup clear accepted");
+  std::uint64_t t = run(ctrl, 100, 2000);
+  check(!ctrl.failed() && ctrl.gear_shown() == 'P' && ctrl.drawn(), "idle: P on the HUD");
+  transport.gear = 5;
+  t = run(ctrl, t, 1000);
+  check(ctrl.gear_shown() == '1', "gear change redraws");
+
+  transport.gear = 6;
+  check(ctrl.submit(sample_frame()), "guidance accepted over the gear screen");
+  t = run(ctrl, t, 2000);
+  check(ctrl.drawn() && ctrl.gear_shown() == 0, "guidance replaces the gear screen and keeps the HUD");
+
+  check(ctrl.submit(clear_frame()), "guidance end accepted");
+  t = run(ctrl, t, 2000);
+  check(ctrl.gear_shown() == '2', "after guidance the gear screen comes back");
+
+  transport.gear = -1;  // Vehicle falls silent
+  t = run(ctrl, t, 5000);
+  check(ctrl.gear_shown() == 0 && !ctrl.drawn() && !ctrl.failed(), "gear unknown: screen taken down");
+}
+
+void test_gear_screen_off_by_default() {
+  FakeVmostTransport transport;
+  transport.include_vehicle = true;
+  transport.gear = 3;
+  entryevo::F54MostController ctrl(transport);
+  check(ctrl.submit(clear_frame()), "startup clear accepted");
+  (void)run(ctrl, 100, 3000);
+  check(vehicle_messages(transport) == 0 && ctrl.gear_shown() == 0 && !ctrl.drawn(),
+        "without enable_gear nothing is asked or drawn");
+}
+
+void test_gear_failure_keeps_guidance() {
+  FakeVmostTransport transport;
+  transport.include_kombi = false;
+  transport.include_vehicle = true;
+  transport.gear = 7;
+  transport.refuse_polygons = true;
+  entryevo::F54MostController ctrl(transport);
+  ctrl.enable_gear(true);
+  check(ctrl.submit(clear_frame()), "startup clear accepted");
+  std::uint64_t t = run(ctrl, 100, 6000);
+  check(!ctrl.failed() && ctrl.gear_shown() == 0, "refused gear screen does not stop the controller");
+  t = run(ctrl, t, 2000);
+  transport.refuse_polygons = false;
+  check(ctrl.submit(sample_frame()), "guidance accepted");
+  (void)run(ctrl, t, 2000);
+  check(!ctrl.failed() && ctrl.drawn(), "turn arrows still draw");
+}
+
 int main() {
+  test_gear_glyphs_and_calls();
+  test_gear_screen_yields_to_guidance();
+  test_gear_screen_off_by_default();
+  test_gear_failure_keeps_guidance();
   test_packetizer_dual_terminal();
   test_fallback_when_c04_unanswered();
   test_startup_clear_probe_enables_layout();

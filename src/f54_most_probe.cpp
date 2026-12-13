@@ -3,7 +3,9 @@
 //   ./f54-most-probe scan          # Query MOST Registry, FktIDs (0x000), 0x0201 GetInstance, and 0xC04 sizes
 //   ./f54-most-probe draw [secs]   # Draw a test turn-right + 3-lane guidance frame, hold, then clear
 
+#include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -841,6 +843,652 @@ int run_pack_draw(int hold_seconds) {
   return 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// Round 14 measurements (custom HUD screens: can we do gear / mode / shift bar?)
+//   registry          every FBlock in the MOST registry + Get HUDSelection
+//   vehicle [secs]    listen to Vehicle FBlock 0x05 (RPM, gear, drive mode), rates
+//   timing [n]        n small picture batches + n text batches, ms to the HUD's answer
+//   palette [secs]    colour indices 0..15, four squares per page
+// Only the proven calls (SetText, polygons, swap, show) on the proven handles 1..6.
+// ---------------------------------------------------------------------------
+
+// A dropped SSH link or Ctrl-C must not leave our drawing on the windscreen:
+// the loops stop and Hud::close() clears.
+volatile std::sig_atomic_t g_stop = 0;
+void on_stop(int) { g_stop = 1; }
+void catch_stop() {
+  std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGHUP, on_stop);
+  std::signal(SIGINT, on_stop);
+  std::signal(SIGTERM, on_stop);
+}
+
+struct Entry {
+  std::uint16_t addr;
+  std::uint8_t fblock;
+  std::uint8_t inst;
+};
+
+// The car's vmostd by default; the host test points these at a fake HUD.
+const char* env_or(const char* name, const char* fallback) {
+  const char* const v = std::getenv(name);
+  return v != nullptr ? v : fallback;
+}
+struct ProbeTransport : entryevo::EntryEvoVmostTransport {
+  ProbeTransport()
+      : entryevo::EntryEvoVmostTransport(
+            env_or("ENTRYEVO_VMOST_SOCK", "/var/run/vmost_sockstream"),
+            env_or("ENTRYEVO_VMOST_LIB", "libvmostclient.so.1")) {}
+};
+
+bool open_with_registry(entryevo::EntryEvoVmostTransport* t,
+                        std::vector<Entry>* entries) {
+  if (!t->open()) {
+    std::fprintf(stderr, "ERROR: failed to open vmostd: %s\n", t->error().c_str());
+    return false;
+  }
+  (void)t->shadow(entryevo::kRegistryFblock, 0, true);
+  (void)t->send(entryevo::f54_registry_request());
+  const std::uint64_t deadline = monotonic_ms() + 3000;
+  while (monotonic_ms() < deadline && entries->empty()) {
+    (void)t->pump(50);
+    entryevo::VmostMessage msg;
+    while (t->next(&msg)) {
+      if (msg.fblock != entryevo::kRegistryFblock ||
+          msg.function != entryevo::kRegistryFkt ||
+          msg.operation != entryevo::kMostOpStatus) continue;
+      const std::size_t start = (msg.data.size() % 4 == 2) ? 2 : 0;
+      for (std::size_t i = start; i + 4 <= msg.data.size(); i += 4) {
+        entries->push_back(Entry{
+            static_cast<std::uint16_t>((msg.data[i] << 8) | msg.data[i + 1]),
+            msg.data[i + 2], msg.data[i + 3]});
+      }
+    }
+  }
+  (void)t->shadow(entryevo::kRegistryFblock, 0, false);
+  if (entries->empty()) std::printf("No registry answer.\n");
+  return !entries->empty();
+}
+
+const Entry* find_entry(const std::vector<Entry>& entries, std::uint8_t fblock,
+                        std::uint8_t inst, bool any_inst) {
+  for (const Entry& e : entries) {
+    if (e.fblock == fblock && (any_inst || e.inst == inst)) return &e;
+  }
+  return nullptr;
+}
+
+void print_rx(const entryevo::VmostMessage& rx, std::uint64_t t0) {
+  std::printf("  +%5llu ms %02x/%02x fkt=0x%03x op=0x%x len=%u data=",
+              static_cast<unsigned long long>(monotonic_ms() - t0), rx.fblock,
+              rx.instance, rx.function, rx.operation,
+              static_cast<unsigned>(rx.data.size()));
+  print_hex(rx.data);
+  std::printf("\n");
+}
+
+int run_registry(bool hud_gets) {
+  ProbeTransport t;
+  std::vector<Entry> entries;
+  if (!open_with_registry(&t, &entries)) { t.close(); return 1; }
+  std::printf("MOST registry, %u entries:\n", static_cast<unsigned>(entries.size()));
+  for (const Entry& e : entries) {
+    const char* note = e.fblock == 0x82 ? "  HUDTerminal"
+                     : e.fblock == 0x05 ? "  Vehicle (RPM, gear, mode?)"
+                     : e.fblock == 0xe0 ? "  KombiInterface"
+                     : e.fblock == 0xe1 ? "  HUDInterface" : "";
+    std::printf("  Addr=0x%04x FBlock=0x%02x Inst=0x%02x%s\n", e.addr, e.fblock,
+                e.inst, note);
+  }
+  // Function lists (Get 0x000) of the blocks we care about, and the HUD's own
+  // selection / adjust values. Get only: nothing is changed.
+  const std::uint8_t blocks[] = {0x82, 0x05, 0xe0, 0xe1};
+  for (std::uint8_t fb : blocks) {
+    const Entry* e = find_entry(entries, fb, 0, true);
+    if (e == nullptr) continue;
+    (void)t.shadow(e->fblock, e->inst, true);
+    std::vector<std::uint16_t> fkts = {0x000};
+    if (fb == 0x82 && hud_gets) { fkts.push_back(0xc01); fkts.push_back(0xc02); }
+    for (std::uint16_t fkt : fkts) {
+      entryevo::VmostMessage m;
+      m.address = e->addr; m.fblock = e->fblock; m.instance = e->inst;
+      m.function = fkt; m.operation = entryevo::kMostOpGet;
+      m.channel = entryevo::kMostControlChannel;
+      std::printf("Get %02x/%02x fkt=0x%03x rc=%d\n", e->fblock, e->inst, fkt, t.send(m));
+      const std::uint64_t t0 = monotonic_ms();
+      bool got = false;
+      while (monotonic_ms() < t0 + 500 && !got) {
+        (void)t.pump(30);
+        entryevo::VmostMessage rx;
+        while (t.next(&rx)) {
+          if (rx.fblock == e->fblock && rx.function == fkt && rx.operation > 8) {
+            print_rx(rx, t0);
+            got = true;
+          }
+        }
+      }
+      if (!got) std::printf("  no answer\n");
+    }
+    (void)t.shadow(e->fblock, e->inst, false);
+  }
+  t.close();
+  return 0;
+}
+
+// Vehicle FBlock 0x05, function IDs recovered from libhmil6services.so.
+struct VehicleFkt { std::uint16_t fkt; const char* name; };
+const VehicleFkt kVehicleFkts[] = {
+    {0xcd0, "EngineSpeed2"}, {0x228, "GearBox"}, {0xcc2, "GearIndicator"},
+    {0xcf0, "FESVehicleDynamicSwitchHMI"}, {0xc7c, "VehicleDynamicSwitchHMI"},
+    {0xc73, "VehicleDynamic"},
+    {0x621, "CarSpeed2"}, {0xcd3, "AngleAcceleratorPedal2"},
+};
+
+int run_vehicle(int seconds) {
+  ProbeTransport t;
+  std::vector<Entry> entries;
+  if (!open_with_registry(&t, &entries)) { t.close(); return 1; }
+  const Entry* v = find_entry(entries, 0x05, 0, true);
+  if (v == nullptr) {
+    std::printf("No Vehicle FBlock 0x05 in the registry: RPM/gear/mode must come from CDS.\n");
+    t.close();
+    return 2;
+  }
+  std::printf("Vehicle 05/%02x @ 0x%04x. Listening %d s: REV THE ENGINE, change gear and drive mode.\n",
+              v->inst, v->addr, seconds);
+  std::fflush(stdout);
+  (void)t.shadow(v->fblock, v->inst, true);
+
+  // Rates count Status messages only (not our own Get echoes or errors). A value
+  // line is printed when the data changes, at most 150 per function.
+  struct Stat {
+    std::uint16_t fkt; unsigned status, error, other, lines;
+    std::uint64_t first, last; std::vector<std::uint8_t> value; bool notified;
+  };
+  std::vector<Stat> stats;
+  const std::uint64_t t0 = monotonic_ms();
+  const std::uint64_t half = t0 + static_cast<std::uint64_t>(seconds) * 500;
+  const std::uint64_t end = t0 + static_cast<std::uint64_t>(seconds) * 1000;
+  std::uint64_t next_get = half;
+  unsigned gets = 0;
+  while (monotonic_ms() < end && !g_stop) {
+    (void)t.pump(20);
+    const std::uint64_t now = monotonic_ms();
+    entryevo::VmostMessage rx;
+    while (t.next(&rx)) {
+      if (rx.fblock != v->fblock) continue;
+      Stat* s = nullptr;
+      for (Stat& x : stats) if (x.fkt == rx.function) s = &x;
+      if (s == nullptr) {
+        stats.push_back(Stat{rx.function, 0, 0, 0, 0, 0, 0, {}, false});
+        s = &stats.back();
+      }
+      if (rx.operation == entryevo::kMostOpError || rx.operation == entryevo::kMostOpErrorAck) {
+        if (s->error++ == 0) print_rx(rx, t0);
+        continue;
+      }
+      if (rx.operation != entryevo::kMostOpStatus) { ++s->other; continue; }
+      if (s->status++ == 0) s->first = now;
+      s->last = now;
+      if (now < half) s->notified = true;
+      bool wanted = false;
+      for (const VehicleFkt& k : kVehicleFkts) if (k.fkt == rx.function) wanted = true;
+      const bool changed = rx.data != s->value;
+      s->value = rx.data;
+      if ((wanted && changed && s->lines < 150) || s->lines < 3) { print_rx(rx, t0); ++s->lines; }
+    }
+    // Wanted functions nobody has on notification: from half-time on, ask five
+    // times a second (Get = read) so the values are seen changing.
+    if (now >= next_get) {
+      next_get = now + 200;
+      for (const VehicleFkt& k : kVehicleFkts) {
+        bool skip = false;
+        for (const Stat& x : stats) if (x.fkt == k.fkt && (x.notified || x.error > 0)) skip = true;
+        if (skip) continue;
+        entryevo::VmostMessage m;
+        m.address = v->addr; m.fblock = v->fblock; m.instance = v->inst;
+        m.function = k.fkt; m.operation = entryevo::kMostOpGet;
+        m.channel = entryevo::kMostControlChannel;
+        const int rc = t.send(m);
+        if (gets++ < 7) std::printf("  +%5llu ms not notified, polling with Get 0x%03x %s rc=%d\n",
+                                    static_cast<unsigned long long>(now - t0), k.fkt, k.name, rc);
+      }
+    }
+  }
+  std::printf("Summary (notified = sent by the car unasked; polled = answers to our 5/s Get):\n");
+  for (const Stat& s : stats) {
+    const char* name = "";
+    for (const VehicleFkt& k : kVehicleFkts) if (k.fkt == s.fkt) name = k.name;
+    const double span = (s.last - s.first) / 1000.0;
+    std::printf("  0x%03x %-28s %s status=%u rate=%.1f/s error=%u other=%u\n", s.fkt, name,
+                s.notified ? "notified" : "polled  ", s.status,
+                span > 0 ? (s.status - 1) / span : 0.0, s.error, s.other);
+  }
+  if (stats.empty()) std::printf("  nothing received from 0x05\n");
+  (void)t.shadow(v->fblock, v->inst, false);
+  t.close();
+  return 0;
+}
+
+// HUD 82/00 session on the Packetizer channel, as the forwarder draws.
+struct Hud {
+  ProbeTransport t;
+  std::uint16_t host = 0;
+  entryevo::F54HandleMap h = entryevo::f54_default_handles();
+  std::uint16_t visible = 0;  // picture buffer on show
+
+  bool open() {
+    std::vector<Entry> entries;
+    if (!open_with_registry(&t, &entries)) { t.close(); return false; }
+    const Entry* e = find_entry(entries, entryevo::kHudFblock, entryevo::kHudInstanceHud, false);
+    if (e == nullptr) { std::printf("No HUD 82/00 found.\n"); t.close(); return false; }
+    host = e->addr;
+    (void)t.shadow(entryevo::kHudFblock, entryevo::kHudInstanceHud, true);
+    (void)t.shadow(0xf1, 0x06, true);
+    return true;
+  }
+
+  // Times from the flush, -1 = not seen: tx = Packetizer says delivered (F1/06
+  // 0x001), rxc = Packetizer RxComplete (F1/06 0x005), first = first HUD answer,
+  // ack = ResultAck for the LAST call (function and handle), done = ack, else rxc.
+  struct Result {
+    int tx_ms = -1, rxc_ms = -1, first_ms = -1, ack_ms = -1;
+    unsigned answers = 0, bytes = 0;
+    bool refused = false;
+    int done_ms() const { return ack_ms >= 0 ? ack_ms : rxc_ms; }
+  };
+
+  // Sends one batch and waits for the answer to its last call, 150 ms past
+  // RxComplete, or wait_ms. whole: always wait wait_ms (the clear).
+  Result batch(const std::vector<entryevo::F54MostCall>& calls, int wait_ms,
+               bool verbose, bool whole = false) {
+    Result r;
+    if (calls.empty()) return r;
+    entryevo::VmostMessage rx;
+    (void)t.pump(0);
+    while (t.next(&rx)) {}  // late answers to an earlier batch are not ours
+    for (const entryevo::F54MostCall& c : calls) {
+      entryevo::VmostMessage m;
+      m.address = host; m.fblock = entryevo::kHudFblock;
+      m.instance = entryevo::kHudInstanceHud;
+      m.function = c.function; m.operation = c.operation; m.data = c.data;
+      m.channel = entryevo::kMostPacketizerChannel;
+      r.bytes += static_cast<unsigned>(c.data.size());
+      if (t.send(m) != 0) { r.refused = true; return r; }
+    }
+    const std::uint64_t t0 = monotonic_ms();
+    if (t.flush_packetizer(host, entryevo::kHudFblock, entryevo::kHudInstanceHud, 0x300, 0) != 0) {
+      r.refused = true;
+      return r;
+    }
+    const entryevo::F54MostCall& last = calls.back();
+    for (;;) {
+      const int now = static_cast<int>(monotonic_ms() - t0);
+      if (now >= wait_ms || g_stop) break;
+      if (!whole && (r.refused || r.ack_ms >= 0 || (r.rxc_ms >= 0 && now > r.rxc_ms + 150))) break;
+      (void)t.pump(5);
+      while (t.next(&rx)) {
+        if (rx.fblock != entryevo::kHudFblock && rx.fblock != 0xf1) continue;
+        const int ms = static_cast<int>(monotonic_ms() - t0);
+        if (verbose) print_rx(rx, t0);
+        if (rx.fblock == 0xf1) {
+          if (rx.function == 0x001 && !rx.data.empty() && rx.data[0] == 1 && r.tx_ms < 0) r.tx_ms = ms;
+          if (rx.function == 0x005 && r.rxc_ms < 0) r.rxc_ms = ms;
+          continue;
+        }
+        if (rx.operation <= 8) continue;  // the shadow's copy of our own calls
+        ++r.answers;
+        if (r.first_ms < 0) r.first_ms = ms;
+        if (rx.operation == entryevo::kMostOpErrorAck || rx.operation == entryevo::kMostOpError) {
+          if (!verbose) print_rx(rx, t0);
+          r.refused = true;
+        } else if (rx.function == last.function && rx.operation == entryevo::kMostOpResultAck &&
+                   rx.data.size() >= 2 && last.data.size() >= 2 &&
+                   rx.data[0] == last.data[0] && rx.data[1] == last.data[1]) {
+          r.ack_ms = ms;
+        }
+      }
+    }
+    return r;
+  }
+
+  // One picture into the hidden buffer, then swap. rects: x0,y0,x1,y1,colour.
+  struct Rect { std::uint16_t x0, y0, x1, y1; std::uint8_t colour; };
+  std::vector<entryevo::F54MostCall> picture(const std::vector<Rect>& rects) {
+    const std::uint16_t target = (visible == h.picture_a) ? h.picture_b : h.picture_a;
+    std::vector<entryevo::F54MostCall> c;
+    c.push_back(entryevo::f54_empty_call(target));
+    c.push_back(entryevo::f54_line_call(target, 0));
+    int colour = -1;
+    for (const Rect& r : rects) {
+      if (r.colour != colour) { c.push_back(entryevo::f54_fill_call(target, r.colour)); colour = r.colour; }
+      std::vector<entryevo::F54Point> p(4);
+      p[0].x = r.x0; p[0].y = r.y0; p[1].x = r.x1; p[1].y = r.y0;
+      p[2].x = r.x1; p[2].y = r.y1; p[3].x = r.x0; p[3].y = r.y1;
+      c.push_back(entryevo::f54_polygon_call(target, p));
+    }
+    if (visible != 0) {
+      c.push_back(entryevo::f54_swap_call(visible, target));
+    } else {
+      c.push_back(entryevo::f54_show_call(target, true));
+    }
+    c.push_back(entryevo::f54_show_call(h.frame, true));  // as f54_draw_frame_calls ends
+    visible = target;
+    return c;
+  }
+
+  std::vector<entryevo::F54MostCall> text(std::uint16_t handle, const std::string& s) {
+    std::vector<entryevo::F54MostCall> c;
+    c.push_back(entryevo::f54_show_call(handle, true));
+    c.push_back(entryevo::f54_text_call(handle, s));
+    return c;
+  }
+
+  void close() {
+    std::printf("Clearing the HUD...\n");
+    const Result r = batch(entryevo::f54_clear_frame_calls(h, visible), 600, false, true);
+    std::printf("  clear: %u answers%s\n", r.answers, r.refused ? ", REFUSED" : "");
+    (void)t.shadow(0xf1, 0x06, false);
+    (void)t.shadow(entryevo::kHudFblock, entryevo::kHudInstanceHud, false);
+    t.close();
+  }
+};
+
+// A 10-segment bar, `lit` segments on: the shape a shift light would have.
+std::vector<Hud::Rect> bar_rects(int lit) {
+  std::vector<Hud::Rect> r;
+  for (int i = 0; i < lit && i < 10; ++i) {
+    const std::uint16_t x = static_cast<std::uint16_t>(8 + i * 11);
+    r.push_back(Hud::Rect{x, 28, static_cast<std::uint16_t>(x + 8), 52,
+                          i < 7 ? entryevo::kHudColorAccent : entryevo::kHudColorMain});
+  }
+  return r;
+}
+
+void print_stats(const char* what, std::vector<int> ack, unsigned sent, std::uint64_t span_ms) {
+  std::sort(ack.begin(), ack.end());
+  if (ack.empty()) {
+    std::printf("%s: %u sent, NO batch answered\n", what, sent);
+    return;
+  }
+  std::printf("%s: %u sent, %u answered, done ms min/median/max = %d/%d/%d, %.1f batches/s overall\n",
+              what, sent, static_cast<unsigned>(ack.size()), ack.front(),
+              ack[ack.size() / 2], ack.back(),
+              span_ms > 0 ? sent * 1000.0 / span_ms : 0.0);
+}
+
+void print_batch(const char* what, int i, unsigned calls, const Hud::Result& r) {
+  std::printf("  %s #%02d calls=%2u bytes=%3u tx=%4d rxc=%4d first=%4d ack=%4d ms answers=%u\n",
+              what, i, calls, r.bytes, r.tx_ms, r.rxc_ms, r.first_ms, r.ack_ms, r.answers);
+}
+
+// One pass of n batches made by make(i). Gives up after 5 unanswered in a row,
+// so a HUD that answers differently costs seconds, not minutes.
+int timing_pass(Hud* hud, const char* what, int n, int gap_ms,
+                std::vector<entryevo::F54MostCall> (*make)(Hud*, int)) {
+  std::vector<int> done;
+  const std::uint64_t start = monotonic_ms();
+  unsigned sent = 0;
+  int silent = 0;
+  for (int i = 0; i < n && !g_stop; ++i) {
+    const std::vector<entryevo::F54MostCall> calls = make(hud, i);
+    const Hud::Result r = hud->batch(calls, 1500, i < 2);
+    ++sent;
+    print_batch(what, i, static_cast<unsigned>(calls.size()), r);
+    if (r.refused) { std::printf("  REFUSED: stopping\n"); return 3; }
+    if (r.done_ms() >= 0) { done.push_back(r.done_ms()); silent = 0; }
+    else if (++silent >= 5) { std::printf("  5 batches in a row unanswered: pass ended\n"); break; }
+    if (gap_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+  }
+  print_stats(what, done, sent, monotonic_ms() - start);
+  return 0;
+}
+
+std::vector<entryevo::F54MostCall> make_bar(Hud* hud, int i) {
+  return hud->picture(bar_rects(1 + (i % 18 < 10 ? i % 18 : 18 - i % 18)));  // 1..10..2
+}
+
+std::vector<entryevo::F54MostCall> make_digit(Hud* hud, int i) {
+  std::vector<entryevo::F54MostCall> calls;
+  if (i == 0) calls.push_back(entryevo::f54_show_call(hud->h.distance, true));
+  calls.push_back(entryevo::f54_text_call(hud->h.distance, std::string(1, static_cast<char>('1' + i % 8))));
+  return calls;
+}
+
+int run_timing(int n) {
+  Hud hud;
+  if (!hud.open()) return 1;
+  std::printf("HUD 82/00 @ 0x%04x. WATCH/FILM THE WINDSCREEN: a bar sweeps twice, then digits count.\n", hud.host);
+  (void)hud.batch(hud.text(hud.h.street, "RPM TEST"), 1500, true);
+  // 100 ms gap = the forwarder's pace; no gap = as fast as the HUD answers.
+  int rc = timing_pass(&hud, "PICTURE 100 ms gap", n, 100, make_bar);
+  if (rc == 0) rc = timing_pass(&hud, "PICTURE no gap", n, 0, make_bar);
+  if (rc == 0) rc = timing_pass(&hud, "TEXT (gear digit) no gap", n, 0, make_digit);
+  hud.close();
+  return rc;
+}
+
+int run_clear() {
+  Hud hud;
+  if (!hud.open()) return 1;
+  hud.close();
+  return 0;
+}
+
+int run_palette(int seconds) {
+  Hud hud;
+  if (!hud.open()) return 1;
+  std::printf("HUD 82/00 @ 0x%04x. FILM THE WINDSCREEN: 4 pages, 4 colour squares each, %d s per page.\n",
+              hud.host, seconds);
+  int rc = 0;
+  for (int page = 0; page < 4 && rc == 0 && !g_stop; ++page) {
+    char label[32];
+    std::snprintf(label, sizeof label, "COL %d %d %d %d", page * 4, page * 4 + 1, page * 4 + 2, page * 4 + 3);
+    std::vector<Hud::Rect> rects;
+    for (int j = 0; j < 4; ++j) {
+      const std::uint16_t x = static_cast<std::uint16_t>(6 + j * 30);
+      rects.push_back(Hud::Rect{x, 22, static_cast<std::uint16_t>(x + 24), 56,
+                                static_cast<std::uint8_t>(page * 4 + j)});
+    }
+    std::vector<entryevo::F54MostCall> calls = hud.text(hud.h.street, label);
+    const std::vector<entryevo::F54MostCall> pic = hud.picture(rects);
+    calls.insert(calls.end(), pic.begin(), pic.end());
+    const Hud::Result r = hud.batch(calls, 1500, false);
+    std::printf("  page %d \"%s\" left to right: calls=%u answers=%u done=%d ms%s\n", page, label,
+                static_cast<unsigned>(calls.size()), r.answers, r.done_ms(), r.refused ? " REFUSED" : "");
+    std::fflush(stdout);
+    if (r.refused) rc = 3;
+    for (int i = 0; i < seconds * 10 && !g_stop; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  hud.close();
+  return rc;
+}
+
+// Colours 16..255: 15 pages of 16 squares (two rows of eight, numbers run left
+// to right, top row first). Only 0..15 are known to exist; this looks for more.
+int run_palette_wide(int seconds) {
+  Hud hud;
+  if (!hud.open()) return 1;
+  std::printf("HUD 82/00 @ 0x%04x. FILM THE WINDSCREEN: 15 pages, 16 squares each, %d s per page.\n",
+              hud.host, seconds);
+  int refused = 0;  // an unknown number may be refused: go on, give up after 3 pages
+  for (int first = 16; first < 256 && refused < 3 && !g_stop; first += 16) {
+    char label[32];
+    std::snprintf(label, sizeof label, "COL %d-%d", first, first + 15);
+    std::vector<Hud::Rect> rects;
+    for (int j = 0; j < 16; ++j) {
+      const std::uint16_t x = static_cast<std::uint16_t>(4 + (j % 8) * 15);
+      const std::uint16_t y = static_cast<std::uint16_t>(j < 8 ? 12 : 42);
+      rects.push_back(Hud::Rect{x, y, static_cast<std::uint16_t>(x + 12),
+                                static_cast<std::uint16_t>(y + 24),
+                                static_cast<std::uint8_t>(first + j)});
+    }
+    std::vector<entryevo::F54MostCall> calls = hud.text(hud.h.street, label);
+    const std::vector<entryevo::F54MostCall> pic = hud.picture(rects);
+    calls.insert(calls.end(), pic.begin(), pic.end());
+    const Hud::Result r = hud.batch(calls, 1500, false);
+    std::printf("  \"%s\": calls=%u answers=%u done=%d ms%s\n", label,
+                static_cast<unsigned>(calls.size()), r.answers, r.done_ms(), r.refused ? " REFUSED" : "");
+    std::fflush(stdout);
+    if (r.refused) ++refused;
+    for (int i = 0; i < seconds * 10 && !g_stop; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  hud.close();
+  return refused > 0 ? 3 : 0;
+}
+
+// Which drawing surfaces does this cluster have besides the six of the navigation
+// panel (frame 1, texts 2-4, pictures 5/6)? Asks ImageGetSize for handles 1..40
+// (a read), then, with draw, puts a framed test card on every picture surface
+// that answered, one after the other: each card shows its handle number.
+int run_surfaces(bool draw, int seconds) {
+  Hud hud;
+  if (!hud.open()) return 1;
+  std::printf("HUD 82/00 @ 0x%04x. ImageGetSize for handles 1..40:\n", hud.host);
+  struct Found { std::uint16_t handle, w, h; };
+  std::vector<Found> found;
+  for (std::uint16_t handle = 1; handle <= 40 && !g_stop; ++handle) {
+    entryevo::VmostMessage rx;
+    (void)hud.t.pump(0);
+    while (hud.t.next(&rx)) {}
+    const entryevo::F54MostCall call = entryevo::f54_image_get_size_call(handle, false);
+    entryevo::VmostMessage m;
+    m.address = hud.host; m.fblock = entryevo::kHudFblock; m.instance = entryevo::kHudInstanceHud;
+    m.function = call.function; m.operation = call.operation; m.data = call.data;
+    m.channel = entryevo::kMostPacketizerChannel;
+    if (hud.t.send(m) != 0 ||
+        hud.t.flush_packetizer(hud.host, entryevo::kHudFblock, entryevo::kHudInstanceHud, 0x300, 0) != 0) {
+      std::printf("  handle %2u: send failed\n", handle);
+      continue;
+    }
+    const std::uint64_t t0 = monotonic_ms();
+    bool answered = false;
+    while (!answered && monotonic_ms() - t0 < 700 && !g_stop) {
+      (void)hud.t.pump(5);
+      while (hud.t.next(&rx)) {
+        if (rx.fblock != entryevo::kHudFblock || rx.function != entryevo::kHudImageGetSize ||
+            rx.operation <= 8) continue;
+        answered = true;
+        std::printf("  handle %2u: op=%u data=", handle, static_cast<unsigned>(rx.operation));
+        for (std::uint8_t b : rx.data) std::printf("%02x ", b);
+        entryevo::F54ImageSize sz;
+        if ((rx.operation == entryevo::kMostOpResultAck || rx.operation == entryevo::kMostOpStatus) &&
+            entryevo::f54_parse_image_size(rx.data.data(), rx.data.size(), &sz) &&
+            sz.width >= 10 && sz.height >= 10 && sz.width <= 2000 && sz.height <= 2000) {
+          std::printf(" => %u x %u", sz.width, sz.height);
+          found.push_back(Found{handle, sz.width, sz.height});
+        }
+        std::printf("\n");
+      }
+    }
+    if (!answered) std::printf("  handle %2u: no answer\n", handle);
+    std::fflush(stdout);
+  }
+  std::printf("Picture surfaces: %u\n", static_cast<unsigned>(found.size()));
+  if (draw && !g_stop) {
+    std::printf("WATCH THE WHOLE WINDSCREEN: one test card per surface, %d s each.\n", seconds);
+    unsigned k = 0;
+    for (const Found& f : found) {
+      if (g_stop) break;
+      ++k;
+      std::vector<entryevo::F54MostCall> c;
+      // a surface of an unknown group may need its frame shown: the 4 handles below it
+      for (int below = 4; below >= 1; --below) {
+        if (f.handle > 6 && f.handle - below > 6) {
+          c.push_back(entryevo::f54_show_call(static_cast<std::uint16_t>(f.handle - below), true));
+        }
+      }
+      c.push_back(entryevo::f54_empty_call(f.handle));
+      c.push_back(entryevo::f54_line_call(f.handle, 0));
+      c.push_back(entryevo::f54_fill_call(f.handle, entryevo::kHudColorMain));
+      auto rect = [&](int x0, int y0, int x1, int y1) {
+        std::vector<entryevo::F54Point> p(4);
+        p[0].x = static_cast<std::uint16_t>(x0); p[0].y = static_cast<std::uint16_t>(y0);
+        p[1].x = static_cast<std::uint16_t>(x1); p[1].y = static_cast<std::uint16_t>(y0);
+        p[2].x = static_cast<std::uint16_t>(x1); p[2].y = static_cast<std::uint16_t>(y1);
+        p[3].x = static_cast<std::uint16_t>(x0); p[3].y = static_cast<std::uint16_t>(y1);
+        c.push_back(entryevo::f54_polygon_call(f.handle, p));
+      };
+      const int w = f.w, h = f.h, b = h / 16 > 2 ? h / 16 : 2;
+      rect(0, 0, w, b); rect(0, h - b, w, h); rect(0, 0, b, h); rect(w - b, 0, w, h);  // the frame
+      // the handle's number in seven-segment digits, centred
+      static const unsigned char segs[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+      const int dh = h - 4 * b, dw = dh / 2 > 4 ? dh / 2 : 4, st = dh / 6 > 2 ? dh / 6 : 2;
+      const int digits = f.handle >= 10 ? 2 : 1;
+      int x = (w - digits * dw - (digits - 1) * st * 2) / 2;
+      const int y0 = 2 * b, y1 = y0 + dh, ym = (y0 + y1) / 2;
+      for (int d = digits - 1; d >= 0; --d) {
+        const unsigned sg = segs[d == 1 ? f.handle / 10 : f.handle % 10];
+        const int x1 = x + dw;
+        if (sg & 0x01) rect(x, y0, x1, y0 + st);
+        if (sg & 0x02) rect(x1 - st, y0, x1, ym);
+        if (sg & 0x04) rect(x1 - st, ym, x1, y1);
+        if (sg & 0x08) rect(x, y1 - st, x1, y1);
+        if (sg & 0x10) rect(x, ym, x + st, y1);
+        if (sg & 0x20) rect(x, y0, x + st, ym);
+        if (sg & 0x40) rect(x, ym - st / 2, x1, ym - st / 2 + st);
+        x = x1 + st * 2;
+      }
+      c.push_back(entryevo::f54_show_call(f.handle, true));
+      if (f.handle <= 6) c.push_back(entryevo::f54_show_call(hud.h.frame, true));
+      const Hud::Result r = hud.batch(c, 1500, false);
+      std::printf("  card %u shows the number %u (%u x %u): answers=%u%s\n", k, f.handle, f.w, f.h,
+                  r.answers, r.refused ? " REFUSED" : "");
+      std::fflush(stdout);
+      for (int i = 0; i < seconds * 10 && !g_stop; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      std::vector<entryevo::F54MostCall> off;
+      off.push_back(entryevo::f54_show_call(f.handle, false));
+      off.push_back(entryevo::f54_empty_call(f.handle));
+      for (int below = 1; below <= 4; ++below) {
+        if (f.handle > 6 && f.handle - below > 6) {
+          off.push_back(entryevo::f54_show_call(static_cast<std::uint16_t>(f.handle - below), false));
+        }
+      }
+      (void)hud.batch(off, 800, false, true);
+    }
+  }
+  hud.close();
+  return 0;
+}
+
+// A grid on the navigation picture (126 x 77): a 2 px line every 10 px, white,
+// the lines at 50 and 100 (across) and 50 (down) amber, and amber lines on the
+// last two columns and rows. Counting the lines on a photo gives the part of the
+// picture the windscreen really shows.
+int run_ruler(int seconds) {
+  Hud hud;
+  if (!hud.open()) return 1;
+  std::vector<Hud::Rect> rects;
+  for (int x = 0; x <= 120; x += 10) {
+    if (x % 50 != 0 || x == 0) rects.push_back(Hud::Rect{static_cast<std::uint16_t>(x), 0, static_cast<std::uint16_t>(x + 2), 77, entryevo::kHudColorMain});
+  }
+  for (int y = 0; y <= 70; y += 10) {
+    if (y % 50 != 0 || y == 0) rects.push_back(Hud::Rect{0, static_cast<std::uint16_t>(y), 126, static_cast<std::uint16_t>(y + 2), entryevo::kHudColorMain});
+  }
+  rects.push_back(Hud::Rect{50, 0, 52, 77, entryevo::kHudColorAccent});
+  rects.push_back(Hud::Rect{100, 0, 102, 77, entryevo::kHudColorAccent});
+  rects.push_back(Hud::Rect{0, 50, 126, 52, entryevo::kHudColorAccent});
+  rects.push_back(Hud::Rect{124, 0, 126, 77, entryevo::kHudColorAccent});
+  rects.push_back(Hud::Rect{0, 75, 126, 77, entryevo::kHudColorAccent});
+  const std::vector<entryevo::F54MostCall> calls = hud.picture(rects);
+  const Hud::Result r = hud.batch(calls, 1500, false);
+  std::printf("Ruler grid on the HUD for %d s: calls=%u answers=%u%s. PHOTOGRAPH IT.\n", seconds,
+              static_cast<unsigned>(calls.size()), r.answers, r.refused ? " REFUSED" : "");
+  std::fflush(stdout);
+  for (int i = 0; i < seconds * 10 && !g_stop; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  hud.close();
+  return r.refused ? 3 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -880,7 +1528,24 @@ int main(int argc, char** argv) {
     }
     return run_draw(seconds);
   }
+  catch_stop();
+  if (argc >= 2) {
+    const int arg = argc >= 3 ? std::atoi(argv[2]) : 0;
+    if (std::strcmp(argv[1], "registry") == 0) return run_registry(argc >= 3 && std::strcmp(argv[2], "hud") == 0);
+    if (std::strcmp(argv[1], "clear") == 0) return run_clear();
+    if (std::strcmp(argv[1], "ruler") == 0) return run_ruler(arg > 0 && arg <= 120 ? arg : 30);
+    if (std::strcmp(argv[1], "surfaces") == 0) {
+      const bool draw = argc >= 3 && std::strcmp(argv[2], "draw") == 0;
+      const int secs = argc >= 4 ? std::atoi(argv[3]) : 0;
+      return run_surfaces(draw, secs > 0 && secs <= 30 ? secs : 6);
+    }
+    if (std::strcmp(argv[1], "palette-wide") == 0) return run_palette_wide(arg > 0 && arg <= 30 ? arg : 4);
+    if (std::strcmp(argv[1], "vehicle") == 0) return run_vehicle(arg > 0 && arg <= 120 ? arg : 30);
+    if (std::strcmp(argv[1], "timing") == 0) return run_timing(arg > 0 && arg <= 200 ? arg : 40);
+    if (std::strcmp(argv[1], "palette") == 0) return run_palette(arg > 0 && arg <= 30 ? arg : 6);
+  }
   std::printf("Usage:\n");
+  std::printf("  %s registry [hud] | vehicle [secs] | timing [n] | palette [secs] | clear   # round 14 measurements\n", argv[0]);
   std::printf("  %s scan              # Query MOST Registry, FktIDs, 0x0201 handles, 0xC04 sizes\n", argv[0]);
   std::printf("  %s create            # Test 0x200 CreateInstance + light up HUD directly\n", argv[0]);
   std::printf("  %s pkt               # List all 0x0101 FBlocks & test 0x300 op=0 Packetizer\n", argv[0]);

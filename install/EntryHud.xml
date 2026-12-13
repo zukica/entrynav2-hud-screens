@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The "HUD" row of iDrive's Media menu: the switches of the head-up display screens. Structure and component kinds
+     as entry-carplay's EntryCarPlay.xml (after Jiraiya43's EntryAad.xml), which work on this car: entry button with
+     text, icon and preview state, a menu state with checkboxes. Its own ids: entryButtonFocusID 32755, connector 213
+     (EntryHud.manifest); EntryAad 210 / 32752, Gauges 211 / 32751, EntryCarPlay 212 / 32754, Drivelog 215 / 32756. -->
+<pluginApps>
+  <pluginApp applicationType="Custom" applicationWeight="202" entryButtonFocusID="32755" insertAfterFocusID="2270" insertStateID="20" text="HUD">
+    <comment/>
+    <entryButton action="2" id="1" model="3" imageModel="4" previewModel="13">
+      <properties/>
+    </entryButton>
+    <actions>
+      <raAction id="2"/>
+      <raAction id="21"/>
+      <raAction id="22"/>
+      <raAction id="23"/>
+      <raAction id="24"/>
+      <raAction id="25"/>
+    </actions>
+    <models>
+      <textIdModel id="3" textId="1">
+        <synonyms/>
+      </textIdModel>
+      <imageIdModel id="4" imageId="55011"/>
+      <imageIdModel id="12" imageId="55012"/>
+      <raPreviewModel id="13" modelType="StatePreview" previewState="11"/>
+      <raBoolModel id="31"/>
+      <textIdModel id="41" textId="10">
+        <synonyms/>
+      </textIdModel>
+      <raBoolModel id="32"/>
+      <textIdModel id="42" textId="11">
+        <synonyms/>
+      </textIdModel>
+      <raBoolModel id="33"/>
+      <textIdModel id="43" textId="12">
+        <synonyms/>
+      </textIdModel>
+      <raBoolModel id="35"/>
+      <textIdModel id="45" textId="14">
+        <synonyms/>
+      </textIdModel>
+      <raBoolModel id="34"/>
+      <textIdModel id="44" textId="13">
+        <synonyms/>
+      </textIdModel>
+    </models>
+    <events>
+      <focusEvent id="51" target="10"/>
+    </events>
+    <hmiStates>
+      <hmiState id="10" text="HUD" textModel="3">
+        <components>
+          <checkbox action="21" id="61" model="31" text="Gear" textModel="41"/>
+          <checkbox action="22" id="62" model="32" text="Rev counter" textModel="42"/>
+          <checkbox action="23" id="63" model="33" text="Drive mode" textModel="43"/>
+          <checkbox action="25" id="65" model="35" text="Turn indicators" textModel="45"/>
+          <separator id="66"/>
+          <checkbox action="24" id="64" model="34" text="CarPlay turn arrows" textModel="44"/>
+        </components>
+      </hmiState>
+      <hmiState id="11" text="HUD" textModel="3">
+        <components>
+          <image id="70" model="12">
+            <properties>
+              <property id="3" value="true"/>
+              <property id="9" value="549"/>
+              <property id="10" value="484"/>
+              <property id="20" value="0"/>
+              <property id="21" value="0"/>
+            </properties>
+          </image>
+        </components>
+      </hmiState>
+    </hmiStates>
+  </pluginApp>
+</pluginApps>

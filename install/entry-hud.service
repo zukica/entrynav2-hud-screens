@@ -1,0 +1,12 @@
+[Unit]
+Description=CarPlay turn-by-turn + gear, revs and drive mode on the factory HUD (entry-carplay -> MOST 0x82)
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=/usr/lib:/usr/local/lib
+ExecStart=/opt/entry-carplay/entryevo-guidance-forwarder --gear --revs=6000,5000,5600 --mode --turn --visible=117,73
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
